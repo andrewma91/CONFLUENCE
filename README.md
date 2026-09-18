@@ -1,1 +1,3 @@
 # CONFLUENCE
+
+Accepted into geoAI

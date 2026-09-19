@@ -65,7 +65,139 @@ def run_climatology(train_loader, test_loader):
         trues.append(batch.y.numpy())
     return metrics(np.concatenate(preds), np.concatenate(trues))
 
-# PENDING
+class LSTMBaseline(nn.Module):
+    def __init__(self, n_local_feat, hidden=128, layers=2, dropout=0.1):
+        super().__init__()
+        self.lstm = nn.LSTM(n_local_feat, hidden, num_layers=layers, batch_first=True, dropout=dropout if layers > 1 else 0.0)
+        self.head = nn.Linear(hidden, 1)
+
+    def forward(self, x_seq):
+        out, _ = self.lstm(x_seq)
+        return self.head(out[:, -1]).squeeze(-1)
+      
+LSTM_SWEEP_GRID = [
+    {"hidden": 64, "layers": 1, "dropout": 0.0}, {"hidden": 128, "layers": 1, "dropout": 0.0}, {"hidden": 256, "layers": 1, "dropout": 0.0},
+  {"hidden": 64, "layers": 2, "dropout": 0.1}, {"hidden": 128, "layers": 2, "dropout": 0.1}, {"hidden": 256, "layers": 2, "dropout": 0.1},
+]
+
+def select_lstm_config(train_loader, val_loader, n_local_feat, t_steps, device, search_seeds=(100, 101), epochs=60, patience=8):
+    print(f"\n{'='*72}")
+    print(f"LSTM hyperparameter search: {len(LSTM_SWEEP_GRID)} configs x " f"{len(search_seeds)} search seeds")
+    print(f"{'='*72}")
+    results = []
+    for cfg in LSTM_SWEEP_GRID:
+        val_losses = []
+        for s in search_seeds:
+            torch.manual_seed(s)
+            model = LSTMBaseline(n_local_feat, **cfg)
+            model = model.to(device)
+            opt = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
+            sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=5, factor=0.5)
+            crit = nn.MSELoss()
+            best_val, bad = float("inf"), 0
+
+            def fwd(batch):
+                xl = unpack_local(batch, n_local_feat, t_steps)
+                return model(xl.permute(0, 2, 1))
+
+            for ep in range(1, epochs + 1):
+                model.train()
+                for batch in train_loader:
+                    batch = batch.to(device)
+                    opt.zero_grad()
+                    loss = crit(fwd(batch), batch.y)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    opt.step()
+                model.eval()
+                vtot = 0.0
+                with torch.no_grad():
+                    for batch in val_loader:
+                        batch = batch.to(device)
+                        vtot += crit(fwd(batch), batch.y).item()
+                vtot /= max(len(val_loader), 1)
+                sched.step(vtot)
+                if vtot < best_val:
+                    best_val, bad = vtot, 0
+                else:
+                    bad += 1
+                    if bad >= patience:
+                        break
+            val_losses.append(best_val)
+
+        mean_val = float(np.mean(val_losses))
+        results.append((cfg, mean_val))
+        print(f"  hidden={cfg['hidden']:>3} layers={cfg['layers']} " f"dropout={cfg['dropout']:.1f}  mean_val_loss={mean_val:.5f} " f"(seeds: {[f'{v:.5f}' for v in val_losses]})")
+
+    best_cfg, best_val = min(results, key=lambda x: x[1])
+    print(f"\nSelected: hidden={best_cfg['hidden']} layers={best_cfg['layers']} " f"dropout={best_cfg['dropout']} (mean val loss={best_val:.5f})")
+    print(f"{'='*72}\n")
+    return best_cfg
+
+class LocalOnlyGCN(nn.Module):
+    def __init__(self, n_local_feat, t_steps, hidden=128):
+        super().__init__()
+        from model import TemporalEncoder, GNNEncoder
+        self.temporal = TemporalEncoder(n_local_feat, t_steps, hidden)
+        self.gnn = GNNEncoder(hidden)
+        self.mlp = nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(0.1), nn.Linear(hidden, 1))
+
+    def forward(self, batch):
+        h = self.temporal(batch.x)
+        h = self.gnn(h, batch.edge_index)
+        return self.mlp(h).squeeze(-1)
+
+
+def train_torch_baseline(model, train_loader, val_loader, test_loader, device, n_local_feat, t_steps, is_lstm, epochs=100, patience=10, lr=1e-3):
+    model = model.to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=5, factor=0.5)
+    crit = nn.MSELoss()
+    best_val, best_state, bad = float("inf"), None, 0
+
+    def forward(batch):
+        if is_lstm:
+            xl = unpack_local(batch, n_local_feat, t_steps)
+            return model(xl.permute(0, 2, 1))
+        return model(batch)
+
+    for ep in range(1, epochs + 1):
+        model.train()
+        for batch in train_loader:
+            batch = batch.to(device)
+            opt.zero_grad()
+            loss = crit(forward(batch), batch.y)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+
+        model.eval()
+        vtot = 0.0
+        with torch.no_grad():
+            for batch in val_loader:
+                batch = batch.to(device)
+                vtot += crit(forward(batch), batch.y).item()
+        vtot /= max(len(val_loader), 1)
+        sched.step(vtot)
+        if vtot < best_val:
+            best_val, bad = vtot, 0
+            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        else:
+            bad += 1
+            if bad >= patience:
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    model.eval()
+    preds, trues = [], []
+    with torch.no_grad():
+        for batch in test_loader:
+            batch = batch.to(device)
+            preds.append(forward(batch).cpu().numpy())
+            trues.append(batch.y.cpu().numpy())
+    n_params = sum(p.numel() for p in model.parameters())
+    return metrics(np.concatenate(preds), np.concatenate(trues)) + (n_params)
 
 if __name__ == "__main__":
     main()

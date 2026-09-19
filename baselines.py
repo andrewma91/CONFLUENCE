@@ -80,6 +80,7 @@ LSTM_SWEEP_GRID = [
   {"hidden": 64, "layers": 2, "dropout": 0.1}, {"hidden": 128, "layers": 2, "dropout": 0.1}, {"hidden": 256, "layers": 2, "dropout": 0.1},
 ]
 
+
 def select_lstm_config(train_loader, val_loader, n_local_feat, t_steps, device, search_seeds=(100, 101), epochs=60, patience=8):
     print(f"\n{'='*72}")
     print(f"LSTM hyperparameter search: {len(LSTM_SWEEP_GRID)} configs x " f"{len(search_seeds)} search seeds")
@@ -198,6 +199,75 @@ def train_torch_baseline(model, train_loader, val_loader, test_loader, device, n
             trues.append(batch.y.cpu().numpy())
     n_params = sum(p.numel() for p in model.parameters())
     return metrics(np.concatenate(preds), np.concatenate(trues)) + (n_params)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data_dir", default="data/processed_real_img")
+    ap.add_argument("--hidden_dim_gcn", type=int, default=128, help="hidden size for LocalOnlyGCN (sweep-selected: 256)")
+    ap.add_argument("--hidden_dim_stgnn", type=int, default=128, help="hidden size for STGNN (sweep-selected: 128)")
+    ap.add_argument("--n_heads_stgnn", type=int, default=4, help="attention heads for STGNN (sweep-selected: 8)")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--seeds", type=int, nargs="+", default=None, help="Run multiple seeds")
+    ap.add_argument("--skip_lstm_search", action="store_true", help="Skip the LSTM hyperparameter search and use fixed defaults ")
+    ap.add_argument("--lstm_search_seeds", type=int, nargs="+", default=[100, 101], help="Seeds used ONLY for LSTM hyperparameter search. Keep disjoint from --seeds")
+    args = ap.parse_args()
+
+    if args.seeds:
+        return run_multiseed(args)
+    return run_single(args, args.seed)
+
+def run_multiseed(args):
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+    print(f"Running {len(args.seeds)} seeds: {args.seeds}\n")
+
+    lstm_cfg = {"hidden": 128, "layers": 2, "dropout": 0.1}
+    if not args.skip_lstm_search:
+        train_loader, val_loader, _, meta = make_splits(
+            args.data_dir, batch_size=32, seed=args.seeds[0], split_mode="temporal")
+        lstm_cfg = select_lstm_config(train_loader, val_loader, len(meta["local_feat_names"]), meta["t_steps"], device, search_seeds=tuple(args.lstm_search_seeds))
+    else:
+        print("Skipping LSTM search (--skip_lstm_search); using defaults " f"{lstm_cfg}\n")
+
+    collected = {}
+    for s in args.seeds:
+        print(f"\n{'#'*72}\n {s}\n{'#'*72}")
+        rows = run_single(args, s, quiet=True, lstm_cfg=lstm_cfg)
+        for name, rmse, mae, r2, p in rows:
+            collected.setdefault(name, {"rmse": [], "mae": [], "r2": [], "params": p})
+            collected[name]["rmse"].append(rmse)
+            collected[name]["mae"].append(mae)
+            collected[name]["r2"].append(r2)
+        for name, rmse, mae, r2, p in rows:
+            print(f" {name:<26} RMSE={rmse:.4f}  R2={r2:.3f}")
+
+    print(f"\n{'='*78}")
+    print(f"MULTI-SEED SUMMARY - {len(args.seeds)} seeds, real data, temporal split")
+    if not args.skip_lstm_search:
+        print(f"LSTM config (selected by val loss, seeds {args.lstm_search_seeds}): " f"hidden={lstm_cfg['hidden']} layers={lstm_cfg['layers']} " f"dropout={lstm_cfg['dropout']}")
+    print(f"{'='*78}")
+    print(f"{'Model':<26}{'RMSE (mean+/-std)':>24}{'R2 (mean+/-std)':>22}")
+    print("-" * 78)
+    for name, d in collected.items():
+        rm, rs = np.mean(d["rmse"]), np.std(d["rmse"])
+        r2m, r2s = np.mean(d["r2"]), np.std(d["r2"])
+        print(f"{name:<26}{rm:>14.4f} +/-{rs:<7.4f}{r2m:>13.3f} +/-{r2s:<7.3f}")
+    print("-" * 78)
+
+    names = list(collected.keys())
+    best = min(names, key=lambda n: np.mean(collected[n]["rmse"]))
+    print(f"\nLowest mean RMSE: {best}")
+
+    if "ST-GNN (full)" in collected and best != "ST-GNN (full)":
+        b, g = collected[best], collected["ST-GNN (full)"]
+        gap = np.mean(g["rmse"]) - np.mean(b["rmse"])
+        pooled = np.sqrt(np.var(b["rmse"]) + np.var(g["rmse"])) + 1e-12
+        print(f"Gap to ST-GNN: {gap:+.4f} RMSE  ({gap/pooled:.2f} pooled std)")
+        if abs(gap) < pooled:
+            print("=> Gap is SMALLER than seed noise.")
+        else:
+            print("=> Gap EXCEEDS seed noise.")
+    return collected
 
 if __name__ == "__main__":
     main()

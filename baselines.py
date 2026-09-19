@@ -268,6 +268,70 @@ def run_multiseed(args):
         else:
             print("=> Gap EXCEEDS seed noise.")
     return collected
+    
+def run_single(args, seed, quiet=False, lstm_cfg=None):
+    lstm_cfg = lstm_cfg or {"hidden": 128, "layers": 2, "dropout": 0.1}
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if not quiet:
+        print(f"Device: {device}\n")
+    torch.manual_seed(seed)
+
+    train_loader, val_loader, test_loader, meta = make_splits(args.data_dir, batch_size=32, seed=seed, split_mode="temporal")
+    n_local_feat = len(meta["local_feat_names"])
+    t_steps = meta["t_steps"]
+    if not quiet:
+        print()
+    rows = []
+    
+    r = run_persistence_fitted(train_loader, test_loader, n_local_feat, t_steps)
+    rows.append(("Persistence (last NDVI)", *r, 0))
+    if not quiet:
+        print(f"Persistence RMSE={r[0]:.4f} MAE={r[1]:.4f} R2={r[2]:.3f}")
+
+    r = run_climatology(train_loader, test_loader)
+    rows.append(("Per-node train mean", *r, 0))
+    if not quiet:
+        print(f"Node-mean RMSE={r[0]:.4f} MAE={r[1]:.4f} R2={r[2]:.3f}")
+
+    if not quiet:
+        print(f"\nTraining LSTM baseline (hidden={lstm_cfg['hidden']} " f"layers={lstm_cfg['layers']} dropout={lstm_cfg['dropout']})...")
+    torch.manual_seed(seed)	
+    r = train_torch_baseline(LSTMBaseline(n_local_feat, **lstm_cfg), train_loader, val_loader, test_loader, device, n_local_feat, t_steps, True)
+    rows.append(("LSTM (no graph, tuned)", *r))
+    if not quiet:
+        print(f"LSTM RMSE={r[0]:.4f} MAE={r[1]:.4f} R2={r[2]:.3f} params={r[3]:,}")
+
+    if not quiet:
+        print("\nTraining local only GCN...")
+    torch.manual_seed(seed)
+    r = train_torch_baseline(LocalOnlyGCN(n_local_feat, t_steps, args.hidden_dim_gcn), train_loader, val_loader, test_loader, device, n_local_feat, t_steps, False)
+    rows.append(("GCN local-only", *r))
+    if not quiet:
+        print(f"GCN local-only RMSE={r[0]:.4f} MAE={r[1]:.4f} R2={r[2]:.3f} params={r[3]:,}")
+
+    if not quiet:
+        print("\nTraining full ST-GNN...")
+    torch.manual_seed(seed)
+    stgnn = STGNN(f_local=meta["f_local"], f_climate=meta["f_climate"], hidden_dim=args.hidden_dim_stgnn, n_heads=args.n_heads_stgnn, t_steps=t_steps, n_local_feat=n_local_feat, n_climate_feat=len(meta["climate_feat_names"]))
+    r = train_torch_baseline(stgnn, train_loader, val_loader, test_loader, device, n_local_feat, t_steps, False)
+    rows.append(("ST-GNN (full)", *r))
+    if not quiet:
+        print(f"ST-GNN full RMSE={r[0]:.4f} MAE={r[1]:.4f} R2={r[2]:.3f} params={r[3]:,}")
+
+    if not quiet:
+        print(f"\n{'='*72}")
+        print(f"BASELINE COMPARISON, seed={seed}")
+        print(f"{'='*72}")
+        print(f"{'Model':<26}{'RMSE':>9}{'MAE':>9}{'R2':>8}{'Params':>12}")
+        print("-" * 72)
+        for name, rmse, mae, r2, p in rows:
+            pstr = f"{p:,}" if p else "--"
+            print(f"{name:<26}{rmse:>9.4f}{mae:>9.4f}{r2:>8.3f}{pstr:>12}")
+        print("-" * 72)
+        best = min(rows, key=lambda x: x[1])
+        print(f"\nLowest RMSE: {best[0]} ({best[1]:.4f})")
+        print("\nNOTE: this is a SINGLE seed. Before drawing any conclusion from a gap under ~5%, run: python src/baselines.py --seeds 0 1 2 3 4")
+    return rows
 
 if __name__ == "__main__":
     main()

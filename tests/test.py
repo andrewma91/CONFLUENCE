@@ -70,14 +70,40 @@ def test_model_forward_batched():
     assert not torch.isnan(out).any(), "NaN in model output (bs=8)"
 
 def test_model_backward():
-  # update
+    model = STGNN(f_local=F_LOCAL, f_climate=F_CLIMATE, hidden_dim=HIDDEN, t_steps=T_STEPS)
+    batch = make_dummy_batch(batch_size=4)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    criterion = torch.nn.MSELoss()
+
+    model.train()
+    optimizer.zero_grad()
+    pred = model(batch)
+    loss = criterion(pred, batch.y)
+    loss.backward()
+    optimizer.step()
+
+    assert loss.item() > 0, "Loss should be positive"
+    assert not torch.isnan(loss), "NaN loss"
 
 
 def test_climate_edge_index_fix():
-  # update
+    B = 4
+    n_clim = N_CLIMATE
+    E = 12
+    edge_per_graph = torch.randint(0, n_clim, (2, E))
+    stacked = edge_per_graph.repeat(B, 1)
+
+    global_edges = STGNN._build_climate_edge_index(stacked, B, n_clim, torch.device("cpu"))
+    assert global_edges.shape == (2, B * E), f"Got {global_edges.shape}"
+    for i in range(B):
+        seg = global_edges[:, i*E : (i+1)*E]
+        assert seg.min() >= i * n_clim, f"Graph {i}: min node id too low"
+        assert seg.max() <  (i+1) * n_clim, f"Graph {i}: max node id too high"
 
 def test_parameter_count():
-  # update
+    model = STGNN(f_local=F_LOCAL, f_climate=F_CLIMATE, hidden_dim=HIDDEN, t_steps=T_STEPS)
+    total = sum(p.numel() for p in model.parameters())
+    assert 50_000 < total < 200_000, f"Unexpected param count: {total:,}"
 
 
 ALL_TESTS = [test_temporal_encoder_shape, test_gnn_encoder_shape, test_cross_scale_attention_shape, test_model_forward_single, test_model_forward_batched, test_model_backward, test_climate_edge_index_fix, test_parameter_count]

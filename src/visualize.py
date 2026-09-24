@@ -250,5 +250,12 @@ def main():
     print("4/4 Multi-output comparison")
     plot_multi_output(out="plots/multi_output.png")
 
+    print("\nAll plots saved to plots/")
+    print("plots/training_curves.png")
+    print("plots/scatter.png")
+    print("plots/per_node_bar.png")
+    print("plots/multi_output.png")
+
+
 if __name__ == "__main__":
     main()

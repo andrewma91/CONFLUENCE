@@ -125,6 +125,16 @@ def main(cfg):
         model, test_loader, criterion, device)
 
     print(f"\n{'='*62}")
+    print(f"Best checkpoint: epoch {ckpt['epoch']}")
+    print(f"Test RMSE: {test_rmse:.4f} (v1 baseline: ~0.036)")
+    print(f"Test MAE: {test_mae:.4f}")
+    print(f"Test R²: {test_r2:.4f}(v 1 baseline: ~0.975)")
+    print(f"Coverage 95%: {test_cov:.3f}ideal: 0.950)")
+    print(f"Parameters: {n_params:,}")
+    print(f"{'='*62}")
+    print(f"\nSaved -> {cfg['checkpoint']}")
+    print(f"History -> {cfg['history']}")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

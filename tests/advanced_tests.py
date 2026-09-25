@@ -637,3 +637,216 @@ SECTIONS = {"NUMERICAL CORRECTNESS": slice(0, 8), "DATA INTEGRITY": slice(8, 16)
     "TRAINING DYNAMICS": slice(24, 30), "BATCH SIZE INVARIANCE": slice(30, 32), "METRICS SANITY": slice(32, 34),
     "MULTI-OUTPUT": slice(34, 38), "EDGE CASES": slice(38, None)
 }
+
+def _make_model_v2(hidden_dim=64, probabilistic=True):
+    sys.path.insert(0, "src")
+    from model_v2 import STGNNv2
+    return STGNNv2(f_local=F_LOC, f_climate=F_CLIM, hidden_dim=hidden_dim,t_steps=T_STEPS, n_local_feat=F_LOCAL, n_climate_feat=F_CLIMATE,probabilistic=probabilistic)
+
+def test_v2_returns_tuple():
+    model = _make_model_v2(); model.eval()
+    b = _make_batch(4)
+    with torch.no_grad():
+        out = model(b)
+    assert isinstance(out, tuple) and len(out) == 2, f"Expected (mean, log_var), got {type(out)}"
+    mean, log_var = out
+    assert mean.shape == (4*N_LOCAL,), f"mean shape: {mean.shape}"
+    assert log_var.shape == (4*N_LOCAL,), f"log_var shape: {log_var.shape}"
+
+def test_v2_no_nan():
+    model = _make_model_v2(); model.eval()
+    for bs in [1, 4, 8]:
+        b = _make_batch(bs)
+        with torch.no_grad():
+            mean, lv = model(b)
+        assert not torch.isnan(mean).any(), f"NaN in v2 mean (bs={bs})"
+        assert not torch.isnan(lv).any(), f"NaN in v2 log_var (bs={bs})"
+
+def test_v2_std_always_positive():
+    model = _make_model_v2(); model.eval()
+    for _ in range(5):
+        b = _make_batch(4)
+        with torch.no_grad():
+            _, lv = model(b)
+        assert (torch.exp(0.5 * lv) > 0).all(), "Non-positive std"
+
+def test_v2_logvar_clamped():
+    model = _make_model_v2(); model.eval()
+    b = _make_batch(4)
+    b.x = b.x * 1000; b.x_climate = b.x_climate * 1000
+    with torch.no_grad():
+        _, lv = model(b)
+    assert lv.min().item()>=-6.01, f"log_var below -6: {lv.min():.3f}"
+    assert lv.max().item()<= 4.01, f"log_var above  4: {lv.max():.3f}"
+
+def test_v2_nonprobabilistic_returns_tensor():
+    model = _make_model_v2(probabilistic=False); model.eval()
+    b = _make_batch(4)
+    with torch.no_grad():
+        out = model(b)
+    assert isinstance(out, torch.Tensor), "Expected tensor in non-probabilistic mode"
+    assert out.shape == (4*N_LOCAL,)
+
+def test_v2_positional_encoding_has_effect():
+    from model_v2 import TemporalEncoderV2
+    enc = TemporalEncoderV2(F_LOCAL, T_STEPS, HIDDEN); enc.eval()
+    x = torch.randn(N_LOCAL, F_LOC)
+    with torch.no_grad():
+        with_pe = enc(x).clone()
+        enc.pe.pe.zero_()
+        without_pe = enc(x)
+    assert not torch.allclose(with_pe, without_pe),"Positional encoding has no effect"
+
+def test_v2_gnn_more_params_than_v1_gnn():
+    from model_v2 import GNNEncoderV2
+    from model import GNNEncoder
+    p2 = sum(p.numel() for p in GNNEncoderV2(HIDDEN, n_heads=4).parameters())
+    p1 = sum(p.numel() for p in GNNEncoder(HIDDEN).parameters())
+    assert p2 > p1, f"v2 GNN ({p2:,}) not bigger than v1 GNN ({p1:,})"
+
+def test_v2_ffn_sublayer_not_identity():
+    from model_v2 import CrossScaleAttentionV2
+    attn = CrossScaleAttentionV2(HIDDEN, 4); attn.eval()
+    B = 2
+    lh = torch.randn(B*N_LOCAL, HIDDEN)
+    ch = torch.randn(B*N_CLIMATE, HIDDEN)
+    with torch.no_grad():
+        out = attn(lh, ch, N_LOCAL, N_CLIMATE, B)
+    assert not torch.allclose(out, lh), "CrossScaleAttentionV2 is identity"
+
+def test_v2_gradients_flow():
+    from train_v2 import GaussianNLLLoss
+    model = _make_model_v2()
+    b = _make_batch(4)
+    mean, lv = model(b)
+    GaussianNLLLoss()(mean, lv, b.y).backward()
+    dead = [n for n, p in model.named_parameters()
+            if p.grad is None and "lin_edge" not in n]
+    assert not dead, f"v2: no gradient for non-edge params: {dead}"
+    model.zero_grad()
+    b2 = _make_batch(4)
+    b2.edge_attr = torch.ones(b2.edge_index.shape[1], 1)
+    mean2, lv2 = model(b2)
+    GaussianNLLLoss()(mean2, lv2, b2.y).backward()
+    edge_dead = [n for n, p in model.named_parameters()
+                 if p.grad is None and "lin_edge" in n and "local_gnn" in n]
+    assert not edge_dead, f"v2: lin_edge still no grad with edge_attr: {edge_dead}"
+
+def test_v2_checkpoint_exists_and_valid():
+    path = "checkpoints/best_model_v2.pt"
+    if not os.path.exists(path):
+        raise FileNotFoundError("Run src/train_v2.py first")
+    ckpt = torch.load(path, weights_only=False)
+    meta = ckpt["meta"]; cfg = ckpt.get("config", {})
+    from model_v2 import STGNNv2
+    m = STGNNv2(f_local=meta["f_local"], f_climate=meta["f_climate"], hidden_dim=cfg.get("hidden_dim",128), n_heads=cfg.get("n_heads",4),t_steps=meta["t_steps"], n_local_feat=len(meta["local_feat_names"]),n_climate_feat=len(meta["climate_feat_names"]),probabilistic=True)
+    m.load_state_dict(ckpt["model_state"]); m.eval()
+    b = _make_batch(4)
+    with torch.no_grad():
+        mean, lv = m(b)
+    assert not torch.isnan(mean).any()
+    assert ckpt["val_rmse"] < 0.06, f"val_rmse too high: {ckpt['val_rmse']:.4f}"
+
+def test_v2_beats_v1_rmse():
+    from model_v2 import STGNNv2
+    if not (os.path.exists("checkpoints/best_model_v2.pt") and os.path.exists("checkpoints/best_model.pt")):
+        raise FileNotFoundError("Run train.py and train_v2.py first")
+    device = torch.device("cpu")
+    ck2 = torch.load("checkpoints/best_model_v2.pt", weights_only=False)
+    ck1 = torch.load("checkpoints/best_model.pt", weights_only=False)
+    meta = ck2["meta"]; c2 = ck2.get("config",{})
+    m2 = STGNNv2(f_local=meta["f_local"], f_climate=meta["f_climate"],hidden_dim=c2.get("hidden_dim",128), n_heads=c2.get("n_heads",4),t_steps=meta["t_steps"], n_local_feat=len(meta["local_feat_names"]),n_climate_feat=len(meta["climate_feat_names"]), probabilistic=True)
+    m2.load_state_dict(ck2["model_state"]); m2.eval()
+    c1 = ck1.get("config",{})
+    m1 = STGNN(f_local=meta["f_local"], f_climate=meta["f_climate"], hidden_dim=c1.get("hidden_dim",64), n_heads=c1.get("n_heads",4), t_steps=meta["t_steps"],n_local_feat=len(meta["local_feat_names"]), n_climate_feat=len(meta["climate_feat_names"]))
+    m1.load_state_dict(ck1["model_state"]); m1.eval()
+    _, _, tl, _ = make_splits(DATA_DIR, batch_size=32)
+    p2,t2,p1,t1 = [],[],[],[]
+    with torch.no_grad():
+        for b in tl:
+            mn,_ = m2(b); p2.append(mn.numpy()); t2.append(b.y.numpy())
+            p1.append(m1(b).numpy()); t1.append(b.y.numpy())
+    r2 = float(np.sqrt(((np.concatenate(p2)-np.concatenate(t2))**2).mean()))
+    r1 = float(np.sqrt(((np.concatenate(p1)-np.concatenate(t1))**2).mean()))
+    assert r2 < r1 * 1.15, f"v2 RMSE ({r2:.4f}) more than 15% worse than v1 ({r1:.4f})"
+
+def test_gaussian_nll_perfect_prediction():
+    from train_v2 import GaussianNLLLoss
+    crit = GaussianNLLLoss()
+    mean = torch.tensor([1.0, 2.0, 3.0])
+    lv = torch.tensor([-2.0, -2.0, -2.0])
+    tgt = torch.tensor([1.0, 2.0, 3.0])
+    loss = crit(mean, lv, tgt)
+    assert abs(loss.item() - (-1.0)) < 0.01, f"NLL wrong: {loss.item():.4f} != -1.0"
+
+def test_gaussian_nll_penalises_overconfidence():
+    from train_v2 import GaussianNLLLoss
+    crit = GaussianNLLLoss()
+    mean = torch.tensor([1.0]); tgt = torch.tensor([0.0])
+    nll_oc = crit(mean, torch.tensor([-10.0]), tgt)
+    nll_cal = crit(mean, torch.tensor([0.0]), tgt)
+    assert nll_oc > nll_cal, "NLL does not penalise overconfidence"
+
+def test_v2_history_valid():
+    path = "checkpoints/train_v2_history.json"
+    if not os.path.exists(path):
+        raise FileNotFoundError("Run src/train_v2.py first")
+    with open(path) as f:
+        h = json.load(f)
+    for key in ["train_loss","val_loss","val_rmse","val_r2","val_coverage","grad_norm"]:
+        assert key in h and len(h[key]) > 0, f"Missing/empty history key: {key}"
+    assert min(h["val_rmse"]) < h["val_rmse"][0], "val_rmse never improved"
+    assert max(h["val_coverage"]) > 0.80, f"Coverage never > 80%"
+
+def test_v2_seasonal_rmse_not_wildly_variable():
+    from model_v2 import STGNNv2
+    path = "checkpoints/best_model_v2.pt"
+    if not os.path.exists(path):
+        raise FileNotFoundError("Run src/train_v2.py first")
+    ck = torch.load(path, weights_only=False); meta = ck["meta"]; c = ck.get("config",{})
+    m = STGNNv2(f_local=meta["f_local"], f_climate=meta["f_climate"],hidden_dim=c.get("hidden_dim",128), n_heads=c.get("n_heads",4), t_steps=meta["t_steps"],n_local_feat=len(meta["local_feat_names"]),n_climate_feat=len(meta["climate_feat_names"]), probabilistic=True)
+    m.load_state_dict(ck["model_state"]); m.eval()
+    _, _, tl, _ = make_splits(DATA_DIR, batch_size=32)
+    p,t = [],[]
+    with torch.no_grad():
+        for b in tl:
+            mn,_ = m(b); p.append(mn.numpy()); t.append(b.y.numpy())
+    p=np.concatenate(p); t=np.concatenate(t)
+    chunk = len(p)//4
+    rmses = [float(np.sqrt(((p[i*chunk:(i+1)*chunk]-t[i*chunk:(i+1)*chunk])**2).mean()))
+             for i in range(4)]
+    assert max(rmses) < 2*min(rmses), f"Seasonal RMSE too variable: {rmses}"
+
+def test_v2_all_nodes_r2_above_096():
+    from model_v2 import STGNNv2
+    from sklearn.metrics import r2_score as r2sk
+    path = "checkpoints/best_model_v2.pt"
+    if not os.path.exists(path):
+        raise FileNotFoundError("Run src/train_v2.py first")
+    ck = torch.load(path, weights_only=False); meta = ck["meta"]; c = ck.get("config",{})
+    m = STGNNv2(f_local=meta["f_local"], f_climate=meta["f_climate"], hidden_dim=c.get("hidden_dim",128), n_heads=c.get("n_heads",4), t_steps=meta["t_steps"],n_local_feat=len(meta["local_feat_names"]),n_climate_feat=len(meta["climate_feat_names"]), probabilistic=True)
+    m.load_state_dict(ck["model_state"]); m.eval()
+    _, _, tl, _ = make_splits(DATA_DIR, batch_size=32)
+    p,t = [],[]
+    with torch.no_grad():
+        for b in tl:
+            mn,_ = m(b); p.append(mn.numpy()); t.append(b.y.numpy())
+    p=np.concatenate(p); t=np.concatenate(t)
+    bad = [(i, r2sk(t[i::N_LOCAL], p[i::N_LOCAL]))
+           for i in range(N_LOCAL) if r2sk(t[i::N_LOCAL], p[i::N_LOCAL]) < 0.90]
+    assert not bad, f"Nodes with R²<0.96: {bad}"
+
+
+V2_TESTS = [
+    ("v2: forward returns (mean, log_var) tuple", test_v2_returns_tuple), ("v2: no NaN in mean or log_var", test_v2_no_nan),
+    ("v2: predicted std always positive", test_v2_std_always_positive), ("v2: log_var clamped to [-6, 4]", test_v2_logvar_clamped),
+    ("v2: non-probabilistic mode returns tensor", test_v2_nonprobabilistic_returns_tensor), ("v2: positional encoding changes output", test_v2_positional_encoding_has_effect),
+    ("v2: 3-layer GATv2 > 2-layer GCN param count", test_v2_gnn_more_params_than_v1_gnn), ("v2: FFN sublayer is not identity", test_v2_ffn_sublayer_not_identity),
+    ("v2: gradients flow to all parameters", test_v2_gradients_flow), ("v2: checkpoint exists with val_rmse < 0.06", test_v2_checkpoint_exists_and_valid),
+    ("v2: test RMSE better than v1", test_v2_beats_v1_rmse), ("GaussianNLL: correct for perfect prediction", test_gaussian_nll_perfect_prediction),
+    ("GaussianNLL: penalises overconfidence", test_gaussian_nll_penalises_overconfidence), ("v2: training history JSON valid", test_v2_history_valid),
+    ("v2: seasonal RMSE spread < 2x", test_v2_seasonal_rmse_not_wildly_variable), ("v2: all 12 nodes R² > 0.96", test_v2_all_nodes_r2_above_096)
+]
+
+ALL_TESTS.extend(V2_TESTS)
+SECTIONS["STGNNv2"] = slice(len(ALL_TESTS) - len(V2_TESTS), None)

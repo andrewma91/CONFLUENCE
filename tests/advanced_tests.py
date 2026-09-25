@@ -606,4 +606,34 @@ def test_plots_exist():
         assert size > 10_000, f"Plot file suspiciously small ({size} bytes): {path}"
 
 FAST_SKIP = {"test_loss_decreases_early","test_loss_decreases_sustained", "test_val_r2_above_threshold","test_val_rmse_below_threshold"}
-# ADD ALL TESTS
+
+ALL_TESTS = [
+    ("no NaN/Inf in forward pass (dummy data)", test_no_nan_forward), ("no NaN/Inf on real test data", test_no_nan_on_real_data),
+    ("gradient flows to every parameter", test_gradient_flows_all_params), ("all gradients are finite", test_gradients_finite),
+    ("deterministic in eval mode", test_deterministic_in_eval), ("stochastic in train mode (dropout active)", test_stochastic_in_train),
+    ("checkpoint round-trip: bit-identical output", test_checkpoint_round_trip), ("output changes after one gradient step", test_output_changes_after_gradient_step),
+    ("all 1000 .pt files load without error", test_all_samples_load), ("sample shapes correct (50 spot checks)", test_sample_shapes_all_files),
+    ("no NaN/Inf in any loaded tensor (100 checks)",test_no_nan_in_dataset), ("all NDVI labels in [0, 1]", test_labels_in_unit_interval),
+    ("raw features within physical ranges", test_raw_physical_ranges), ("normalised features have mean ≈ 0", test_normalised_features_approx_zero_mean),
+    ("train/val/test splits non-overlapping", test_train_val_test_non_overlapping), ("DataLoader reproducible with fixed seed", test_dataloader_reproducible),
+    ("parameter counts exact for hidden=64,128", test_parameter_counts_exact), ("residual connection changes output", test_residual_changes_output),
+    ("LayerNorm actually normalises (mean≈0,var≈1)",test_layernorm_actually_normalises), ("CrossScaleAttention is not identity", test_cross_scale_attention_not_identity),
+    ("temporal last-step ≠ mean-pool", test_temporal_last_vs_mean_differ), ("climate edge fix correct for B=1..32", test_climate_edge_fix_all_batch_sizes),
+    ("no cross-graph edges after climate fix", test_climate_edge_fix_no_cross_graph_edges), ("output shape correct for bs=1..32", test_model_output_shape_all_batch_sizes),
+    ("loss decreases in first 5 epochs", test_loss_decreases_early), ("loss halves in 10 epochs", test_loss_decreases_sustained),
+    ("val R² > 0.90 after 20 epochs", test_val_r2_above_threshold), ("val RMSE < 0.10 after 20 epochs", test_val_rmse_below_threshold),
+    ("gradient clipping actually clips", test_gradient_clipping_works), ("LR scheduler reduces LR on plateau", test_lr_scheduler_reduces_lr),
+    ("identical samples give identical outputs", test_same_sample_same_output_different_batchsizes), ("uneven last batch works", test_uneven_last_batch),
+    ("test metrics in sensible ranges", test_metrics_reasonable), ("per-node R² all > 0.90", test_per_node_r2_all_above_threshold),
+    ("3 output heads produce different predictions",test_multi_output_heads_independent), ("weighted loss weights sum to 1", test_weighted_loss_weights_sum_to_one),
+    ("each head gets independent gradients", test_multi_output_gradients_per_head), ("multi-output checkpoint exists and valid", test_multi_output_checkpoint_exists),
+    ("all-zero input doesn't crash or NaN", test_all_zero_input_no_crash), ("100x scaled input doesn't NaN", test_large_input_no_nan),
+    ("model serialisable with torch.save", test_model_serialisable), ("sweep results JSON valid", test_sweep_results_valid),
+    ("hidden=128 has more params than hidden=64", test_larger_model_more_params), ("tuned checkpoint loadable", test_tune_best_checkpoint_loadable),
+    ("all 4 plot files exist and non-trivial", test_plots_exist)
+]
+
+SECTIONS = {"NUMERICAL CORRECTNESS": slice(0, 8), "DATA INTEGRITY": slice(8, 16), "ARCHITECTURE": slice(16, 24),
+    "TRAINING DYNAMICS": slice(24, 30), "BATCH SIZE INVARIANCE": slice(30, 32), "METRICS SANITY": slice(32, 34),
+    "MULTI-OUTPUT": slice(34, 38), "EDGE CASES": slice(38, None)
+}

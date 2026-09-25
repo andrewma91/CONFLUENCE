@@ -850,3 +850,147 @@ V2_TESTS = [
 
 ALL_TESTS.extend(V2_TESTS)
 SECTIONS["STGNNv2"] = slice(len(ALL_TESTS) - len(V2_TESTS), None)
+
+def _load_calibrated():
+    from model_v2 import STGNNv2
+    path = "checkpoints/calibrated_model_v2.pt"
+    if not os.path.exists(path):
+        raise FileNotFoundError("Run src/calibrate.py first")
+    ckpt = torch.load(path, weights_only=False)
+    meta = ckpt["meta"]; cfg = ckpt.get("config", {})
+    T = ckpt["temperature"]
+    m = STGNNv2(f_local=meta["f_local"], f_climate=meta["f_climate"], hidden_dim=cfg.get("hidden_dim",128), n_heads=cfg.get("n_heads",4), t_steps=meta["t_steps"], n_local_feat=len(meta["local_feat_names"]), n_climate_feat=len(meta["climate_feat_names"]), probabilistic=True)
+    m.load_state_dict(ckpt["model_state"]); m.eval()
+    return m, T, meta, ckpt
+
+def test_calibration_ece_improves():
+    _, _, _, ckpt = _load_calibrated()
+    assert "ece_before" in ckpt and "ece_after" in ckpt
+    assert ckpt["ece_after"] < ckpt["ece_before"], f"ECE did not improve: {ckpt['ece_before']:.4f} -> {ckpt['ece_after']:.4f}"
+
+def test_calibration_ece_below_threshold():
+    _, _, _, ckpt = _load_calibrated()
+    assert ckpt["ece_after"] < 0.05, f"Post-calibration ECE too high: {ckpt['ece_after']:.4f} (want < 0.05)"
+
+def test_calibration_temperature_positive():
+    _, T, _, _ = _load_calibrated()
+    assert T>0, f"Temperature not positive: {T}"
+    assert np.isfinite(T), f"Temperature not finite: {T}"
+    assert 0.1<T<10, f"Temperature implausible: {T}"
+
+def test_calibration_1sigma_coverage():
+    from scipy.stats import norm
+    model, T, meta, _ = _load_calibrated()
+    _, _, test_loader, _ = make_splits(DATA_DIR, batch_size=32)
+    preds, trues, stds = [], [], []
+    with torch.no_grad():
+        for b in test_loader:
+            mean, lv = model(b)
+            preds.append(mean.numpy()); trues.append(b.y.numpy())
+            stds.append((torch.exp(0.5 * lv) * T).numpy())
+    p=np.concatenate(preds); t=np.concatenate(trues); s=np.concatenate(stds)
+    coverage_1sigma = float(np.mean(np.abs(p-t) <= s))
+    assert abs(coverage_1sigma - 0.683) < 0.05, f"±1σ coverage {coverage_1sigma:.3f} not within 5pp of 0.683"
+
+def test_calibration_95_coverage():
+    from scipy.stats import norm
+    model, T, meta, _ = _load_calibrated()
+    _, _, test_loader, _ = make_splits(DATA_DIR, batch_size=32)
+    preds, trues, stds = [], [], []
+    with torch.no_grad():
+        for b in test_loader:
+            mean, lv = model(b)
+            preds.append(mean.numpy()); trues.append(b.y.numpy())
+            stds.append((torch.exp(0.5 * lv) * T).numpy())
+    p=np.concatenate(preds); t=np.concatenate(trues); s=np.concatenate(stds)
+    cov = float(np.mean(np.abs(p-t) <= 1.96 * s))
+    assert abs(cov - 0.95) < 0.03, f"±1.96σ coverage {cov:.3f} not within 3pp of 0.950"
+
+def test_calibration_checkpoint_has_temperature():
+    path = "checkpoints/calibrated_model_v2.pt"
+    if not os.path.exists(path):
+        raise FileNotFoundError("Run src/calibrate.py first")
+    ckpt = torch.load(path, weights_only=False)
+    assert "temperature" in ckpt, "No temperature in calibrated checkpoint"
+    assert isinstance(ckpt["temperature"], float), "Temperature not a float"
+
+def test_calibration_std_ratio_near_ideal():
+    model, T, meta, _ = _load_calibrated()
+    _, _, test_loader, _ = make_splits(DATA_DIR, batch_size=32)
+    preds, trues, stds = [],[],[]
+    with torch.no_grad():
+        for b in test_loader:
+            mean, lv = model(b)
+            preds.append(mean.numpy()); trues.append(b.y.numpy())
+            stds.append((torch.exp(0.5 * lv)* T).numpy())
+    p=np.concatenate(preds); t=np.concatenate(trues); s=np.concatenate(stds)
+    ratio = s.mean() / np.abs(p-t).mean()
+    assert 0.9 < ratio < 1.8, f"std/MAE ratio {ratio:.2f} outside acceptable range [0.9, 1.8]"
+
+
+CALIB_TESTS = [("calibration: ECE improves after temperature scaling", test_calibration_ece_improves), ("calibration: post-calibration ECE < 0.05", test_calibration_ece_below_threshold),
+    ("calibration: temperature T positive and finite", test_calibration_temperature_positive), ("calibration: ±1σ coverage within 5pp of 68.3%", test_calibration_1sigma_coverage),
+    ("calibration: ±1.96σ coverage within 3pp of 95%", test_calibration_95_coverage), ("calibration: checkpoint contains temperature scalar", test_calibration_checkpoint_has_temperature),
+    ("calibration: std/MAE ratio in acceptable range", test_calibration_std_ratio_near_ideal)]
+
+ALL_TESTS.extend(CALIB_TESTS)
+SECTIONS["CALIBRATION"] = slice(len(ALL_TESTS) - len(CALIB_TESTS), None)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fast", action="store_true", help="Skip slow training tests")
+    parser.add_argument("--verbose", action="store_true", help="Print full tracebacks")
+    parser.add_argument("--section", default=None, help="Run one section only")
+    args = parser.parse_args()
+
+    VERBOSE = args.verbose
+
+    _ensure_data_exists()
+    _ensure_checkpoints_exist()
+
+    if not os.path.exists("checkpoints/best_model_v2.pt"):
+        print("\n  [setup] best_model_v2.pt not found -- running train_v2.py...")
+        import subprocess
+        r = subprocess.run([sys.executable, "src/train_v2.py", "--epochs", "60"], capture_output=True, text=True)
+        if r.returncode != 0:
+            print("[setup] train_v2.py failed:", r.stderr[-300:])
+        else:
+            print("[setup] v2 training complete.\n")
+
+    t_total = time.time()
+
+    tests_to_run = ALL_TESTS
+    if args.section:
+        sec_map = {k.upper(): k for k in SECTIONS.keys()}
+        sec_key = args.section.upper()
+        available = list(SECTIONS.keys())
+        if sec_key not in sec_map:
+            print(f"Unknown section. Options: {available}")
+            sys.exit(1)
+        sec = sec_map[sec_key]
+        tests_to_run = list(ALL_TESTS[SECTIONS[sec]])
+
+    for name, fn in tests_to_run:
+        for sec, sl in SECTIONS.items():
+            section_tests = list(ALL_TESTS[sl])
+            if section_tests and (name, fn) == section_tests[0]:
+                print(f"\n- {sec} {chr(8212)*(50-len(sec))}")
+                break
+
+        if args.fast and fn.__name__ in FAST_SKIP:
+            print(f" \033[33mSKIP\033[0m {name} (--fast)")
+            continue
+
+        run_test(name, fn)
+
+    elapsed = time.time() - t_total
+    total = len(PASSED) + len(FAILED)
+    print(f"\n{'═'*60}")
+    print(f" {len(PASSED)}/{total} tests passed  ({elapsed:.1f}s)")
+    if FAILED:
+        print(f"\n FAILED ({len(FAILED)}):")
+        for name, err in FAILED:
+            print(f" XXX {name}")
+            print(f" {err}")
+    print(f"{'═'*60}")
+    sys.exit(0 if not FAILED else 1)

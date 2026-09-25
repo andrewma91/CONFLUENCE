@@ -111,3 +111,4 @@ if __name__ == "__main__":
             assert not torch.isnan(out).any(), "NaN in output"
             assert not torch.isinf(out).any(), "Inf in output"
         print(f" bs={bs}: all batches OK")
+    print("All forward passes clean.")

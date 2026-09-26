@@ -64,7 +64,12 @@ def print_overall(preds, trues, label=""):
     r2_est, r2_lo, r2_hi = bootstrap_ci(preds, trues, r2_score)
     mae_est = mean_absolute_error(trues, preds)
     bias = float((preds-trues).mean())
-  
+
+    print(f"\n Overall metrics {label} {'─'*(40-len(label))}")
+    print(f"RMSE: {rmse_est:.4f} 95% CI [{rmse_lo:.4f}, {rmse_hi:.4f}]")
+    print(f"MAE: {mae_est:.4f}")
+    print(f"R²: {r2_est:.4f} 95% CI [{r2_lo:.4f}, {r2_hi:.4f}]")
+    print(f"Bias: {bias:+.4f}")
     return rmse_est, r2_est
 
 
@@ -97,6 +102,8 @@ def print_seasonal(preds, trues, n_local=12, n_samples_total=150):
         r = float(np.sqrt(((p-t)**2).mean()))
         r2 = float(r2_score(t, p))
         b = float((p-t).mean())
+        print(f" {name:<14} {r:>6.4f} {r2:>6.3f} {b:>+7.4f}")
+
 
 def print_calibration(preds, trues, stds):
     print(f"\n Uncertainty calibration {'─'*31}")
@@ -106,16 +113,40 @@ def print_calibration(preds, trues, stds):
     for n_sigma, expected in [(1, 0.683), (1.96, 0.950), (2, 0.954), (3, 0.997)]:
         actual = float(np.mean(errors <= n_sigma * stds))
         ok = "✓" if abs(actual - expected) < 0.05 else "✗ (off)"
-      
+        print(f" ±{n_sigma:.2f}σ {expected:>9.3f} {actual:>7.3f} {ok:>11}")
+
+    print(f"\n Mean predicted std: {stds.mean():.4f}")
+    print(f"Actual error std: {errors.std():.4f}")
     ratio = stds.mean() / (errors.std() + 1e-8)
+    if ratio > 1.2:
+        print(f" Model is OVERCONFIDENT (ratio={ratio:.2f}): uncertainty underestimated")
+    elif ratio < 0.8:
+        print(f" Model is UNDERCONFIDENT (ratio={ratio:.2f}): uncertainty overestimated")
+    else:
+        print(f" Well calibrated (ratio={ratio:.2f})")
 
 
 def print_error_distribution(preds, trues):
     errors = preds-trues
+    print(f"\n Error distribution {'─'*36}")
+    print(f"Mean: {errors.mean():+.5f}")
+    print(f"Std: {errors.std():.5f}")
+    print(f"Skew: {stats.skew(errors):+.4f} (0=symmetric)")
+    print(f"Kurtosis: {stats.kurtosis(errors):+.4f} (0=normal tails)")
+    print(f"Max error: {np.abs(errors).max():.4f}")
+    print(f"P90 error: {np.percentile(np.abs(errors), 90):.4f}")
+    print(f"P99 error: {np.percentile(np.abs(errors), 99):.4f}")
 
 
 def print_comparison(v1_rmse, v1_r2, v2_rmse, v2_r2, v2_params, v1_params=65153):
+    print(f"\n v1 vs v2 comparison {'─'*35}")
+    print(f"{'Metric':<14} {'v1 (base)':>10} {'v2 (new)':>9} {'Δ':>8}")
+    print(f"{'-'*14} {'-'*10} {'-'*9} {'-'*8}")
+    print(f"{'RMSE':<14} {v1_rmse:>10.4f} {v2_rmse:>9.4f} {v2_rmse-v1_rmse:>+8.4f}")
+    print(f"{'R²':<14} {v1_r2:>10.4f} {v2_r2:>9.4f} {v2_r2-v1_r2:>+8.4f}")
+    print(f"{'Parameters':<14} {v1_params:>10,} {v2_params:>9,}" f"{v2_params/v1_params:.1f}x")
     pct = (v1_rmse-v2_rmse)/v1_rmse*100
+    print(f"\n RMSE improvement: {pct:.1f}%")
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

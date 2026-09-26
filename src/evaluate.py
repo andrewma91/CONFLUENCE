@@ -70,3 +70,38 @@ def print_per_node_metrics(preds, trues, node_names, n_local: int = 12):
     print(f" {'─'*18} {'─'*6} {'─'*6} {'─'*6}")
     print(f" {'Mean':<18} {np.mean(node_rmse):>6.4f} {'':>6} {np.mean(node_r2):>6.4f}")
     return node_rmse, node_r2
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Evaluate trained ST-GNN")
+    parser.add_argument("--checkpoint", default="checkpoints/best_model.pt", help="Path to checkpoint file")
+    parser.add_argument("--data_dir", default="data/processed", help="Path to processed dataset")
+    parser.add_argument("--batch_size", type=int, default=32)
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+
+    if not os.path.exists(args.checkpoint):
+        print(f"Checkpoint not found: {args.checkpoint}")
+        print("Run src/train.py first.")
+        sys.exit(1)
+
+    model, meta, ckpt = load_model_from_checkpoint(args.checkpoint, device)
+
+    _, _, test_loader, _ = make_splits(args.data_dir, batch_size=args.batch_size)
+
+    n_local = meta["n_local"]
+    preds, trues = collect_predictions(model, test_loader, device, n_local)
+
+    print_overall_metrics(preds, trues)
+    print_per_node_metrics(preds, trues, NODE_NAMES, n_local)
+
+    print("\n Prediction range check")
+    print(f" Pred min={preds.min():.3f} max={preds.max():.3f}" f"mean={preds.mean():.3f}  std={preds.std():.3f}")
+    print(f" True min={trues.min():.3f} max={trues.max():.3f}" f"mean={trues.mean():.3f}  std={trues.std():.3f}")
+
+    print()
+
+if __name__ == "__main__":
+    main()

@@ -62,7 +62,16 @@ class GNNEncoderV2(nn.Module):
         self.norm3 = nn.LayerNorm(hidden_dim)
 
     def forward(self, x: torch.Tensor, edge_index: torch.Tensor, edge_attr: torch.Tensor = None) -> torch.Tensor:
-        # vars here
+        h = self.norm1(x)
+        h = F.elu(self.conv1(h, edge_index, edge_attr))+x
+
+        r = h
+        h = self.norm2(h)
+        h = F.elu(self.conv2(h, edge_index, edge_attr))+r
+
+        r = h
+        h = self.norm3(h)
+        h = F.elu(self.conv3(h, edge_index, edge_attr))+r
 
         return h
 
@@ -112,3 +121,63 @@ class STGNNv2(nn.Module):
         self.climate_gnn = GNNEncoderV2(hidden_dim, n_heads)
         self.cross_attn = CrossScaleAttentionV2(hidden_dim, n_heads)
         self.head = ProbabilisticHead(hidden_dim)
+
+    def forward(self, batch):
+        B = batch.num_graphs
+        n_local = batch.x.shape[0] // B
+        n_clim = batch.x_climate.shape[0] // B
+
+        ea_local = getattr(batch, "edge_attr", None)
+        ea_clim = None
+
+        h_local = self.local_temporal(batch.x)
+        h_climate = self.climate_temporal(batch.x_climate)
+
+        h_local = self.local_gnn(h_local, batch.edge_index, ea_local)
+
+        edge_clim_global = self._build_climate_edge_index(batch.edge_clim, B, n_clim, batch.x.device)
+        h_climate = self.climate_gnn(h_climate, edge_clim_global, ea_clim)
+
+        h_local = self.cross_attn(h_local, h_climate, n_local, n_clim, B)
+
+        mean, log_var = self.head(h_local)
+
+        if self.probabilistic:
+            return mean, log_var
+        return mean
+
+    @staticmethod
+    def _build_climate_edge_index(edge_clim, B, n_clim, device):
+        E = edge_clim.shape[1]
+        ec = edge_clim.view(B, 2, E)
+        offsets = torch.arange(B, device=device).view(B, 1, 1)*n_clim
+        return (ec + offsets).permute(1, 0, 2).reshape(2, -1)
+
+if __name__ == "__main__":
+    import sys; sys.path.insert(0, "src")
+    import json
+    with open("data/processed/meta.json") as f:
+        meta = json.load(f)
+
+    model = STGNNv2(f_local = meta["f_local"], f_climate = meta["f_climate"], t_steps = meta["t_steps"], n_local_feat = len(meta["local_feat_names"]), n_climate_feat = len(meta["climate_feat_names"]), hidden_dim = 128, probabilistic = True)
+    total = sum(p.numel() for p in model.parameters())
+    print(f"STGNNv2 parameters: {total:,}")
+    for name, m in model.named_children():
+        print(f" {name}: {sum(p.numel() for p in m.parameters()):,}")
+    print()
+
+    from dataset import make_splits
+    model.eval()
+    loader, *_ = make_splits("data/processed", batch_size=16)
+    for batch in loader:
+        with torch.no_grad():
+            mean, log_var = model(batch)
+        assert mean.shape == (batch.x.shape[0],)
+        assert log_var.shape == (batch.x.shape[0],)
+        assert not torch.isnan(mean).any()
+        assert not torch.isnan(log_var).any()
+        std = torch.exp(0.5 * log_var)
+        assert (std > 0).all()
+    print("All forward passes clean.")
+    print(f"Sample mean range: [{mean.min():.3f}, {mean.max():.3f}]")
+    print(f"Sample std range: [{std.min():.4f}, {std.max():.4f}]")

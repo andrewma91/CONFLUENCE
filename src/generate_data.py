@@ -142,3 +142,43 @@ def verify_physical_ranges(out_dir: str, n_check: int = 100) -> bool:
         for ok, msg in checks:
             if not ok:
                 issues.append(f"sample {i}: {msg}")
+    if issues:
+        for iss in issues[:5]:
+            print(f"FAIL: {iss}")
+        return False
+    print("All passed")
+    return True
+
+def verify_signal(out_dir: str, n_check: int = 300) -> None:
+    try:
+        from scipy.stats import pearsonr
+    except ImportError:
+        print("scipy not installed")
+        return
+
+    files = sorted(f for f in os.listdir(out_dir) if f.endswith(".pt"))[:n_check]
+    samples = [torch.load(os.path.join(out_dir, f), weights_only=False) for f in files]
+
+    labels = np.array([s["y"] for s in samples])
+    soilm_t0 = np.array([s["x_local"][:, 1] for s in samples])
+    clim_temp = np.array([s["x_climate"][:, 0].mean() for s in samples])
+
+    r_soil, _ = pearsonr(soilm_t0.mean(1), labels.mean(1))
+    r_clim, _ = pearsonr(clim_temp, labels.mean(1))
+
+    print(f"\nSignal verification ({len(samples)} samples):")
+    print(f"NDVI label mean={labels.mean():.3f} std={labels.std():.3f}")
+    print(f"Corr(soil_moisture -> future NDVI): {r_soil:+.3f} (want > 0.4)")
+    print(f"Corr(climate_temp -> future NDVI): {r_clim:+.3f} (want > 0.2)")
+
+if __name__ == "__main__":
+    n = int(sys.argv[1]) if len(sys.argv) > 1 else N_SAMPLES
+    meta = build_dataset("data/processed", n_samples=n)
+
+    print("\nSample shapes (sample_0000):")
+    s = torch.load("data/processed/sample_0000.pt", weights_only=False)
+    for k, v in s.items():
+        print(f"  {k}: {tuple(v.shape)}")
+
+    verify_physical_ranges("data/processed")
+    verify_signal("data/processed")

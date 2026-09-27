@@ -98,7 +98,13 @@ def main():
             print(f"{mode:11s} RMSE={rmse:.4f}  R2={r2:.3f}")
 
     print(f"\n{'='*70}")
+    print(f"random graph control - {len(args.seeds)} seeds, hidden={args.hidden_dim}")
     print(f"{'='*70}")
+    print(f"{'Edge condition':<16}{'RMSE (mean+/-std)':>24}")
+    print("-" * 70)
+    for m in modes:
+        a = np.array(results[m])
+        print(f"{m:<16}{a.mean():>14.4f} +/-{a.std(ddof=0):<7.4f}")
     print("-" * 70)
 
     from scipy import stats
